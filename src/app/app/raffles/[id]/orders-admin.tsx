@@ -26,19 +26,6 @@ function padNumber(n: number) {
   return String(n).padStart(3, "0");
 }
 
-function msLeft(expiresAt: string) {
-  return Math.max(0, new Date(expiresAt).getTime() - Date.now());
-}
-
-function formatCountdown(ms: number) {
-  if (ms <= 0) return "Expirado";
-  const s = Math.floor(ms / 1000);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const ss = s % 60;
-  return `${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m ${String(ss).padStart(2, "0")}s`;
-}
-
 export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
   const [loading, setLoading] = useState(true);
   const [orders, setOrders] = useState<OrderItem[]>([]);
@@ -46,15 +33,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
   const [search, setSearch] = useState("");
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
-
-  // Tick para atualização do relógio a cada segundo
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => setTick((x) => x + 1), 1000);
-    return () => clearInterval(t);
-  }, []);
-
-  async function loadOrders() {
+async function loadOrders() {
     setLoading(true);
     try {
       const res = await fetch(`/api/admin/raffles/${raffleId}/orders`, {
@@ -109,27 +88,21 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
 
   const stats = useMemo(() => {
     let pending = 0, paid = 0, expired = 0;
-    const now = Date.now();
     for (const o of orders) {
       if (o.status === "paid") paid++;
-      else if (o.status === "pending") {
-        if (new Date(o.expires_at).getTime() > now) pending++;
-        else expired++;
-      } else expired++;
+      else if (o.status === "pending") pending++;
+      else if (o.status === "expired") expired++;
     }
     return { pending, paid, expired, total: orders.length };
-  }, [orders, tick]);
+  }, [orders]);
 
   const filteredOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const now = Date.now();
 
     return orders.filter((o) => {
-      const isTimeExpired = new Date(o.expires_at).getTime() <= now;
-
-      if (filter === "pending" && (o.status !== "pending" || isTimeExpired)) return false;
+      if (filter === "pending" && o.status !== "pending") return false;
       if (filter === "paid" && o.status !== "paid") return false;
-      if (filter === "expired" && (o.status !== "expired" && !(o.status === "pending" && isTimeExpired))) return false;
+      if (filter === "expired" && o.status !== "expired") return false;
 
       if (q) {
         const matchesName = o.buyer_name.toLowerCase().includes(q);
@@ -141,7 +114,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
 
       return true;
     });
-  }, [orders, filter, search, tick]);
+  }, [orders, filter, search]);
 
   return (
     <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-4">
@@ -236,7 +209,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
               <th className="p-3">Comprador</th>
               <th className="p-3">Cotas</th>
               <th className="p-3">Total</th>
-              <th className="p-3">Validade (24h)</th>
+              <th className="p-3">Reserva</th>
               <th className="p-3">Status</th>
               <th className="p-3 text-right">Ação</th>
             </tr>
@@ -250,9 +223,10 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
               </tr>
             ) : (
               filteredOrders.map((ord) => {
-                const left = msLeft(ord.expires_at);
-                const isExpired = left <= 0 && ord.status !== "paid";
+                const isExpired = ord.status === "expired";
                 const isPaid = ord.status === "paid";
+                const isCancelled = ord.status === "cancelled";
+                const canConfirm = ord.status === "pending";
 
                 return (
                   <tr key={ord.id} className="hover:bg-white/[0.02] transition">
@@ -290,10 +264,10 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
                         <span className="text-zinc-500">Concluído</span>
                       ) : isExpired ? (
                         <span className="text-rose-400 font-semibold">Expirado</span>
+                      ) : isCancelled ? (
+                        <span className="text-zinc-500">Cancelado</span>
                       ) : (
-                        <span className="text-amber-300 font-semibold">
-                          {formatCountdown(left)}
-                        </span>
+                        <span className="text-amber-300 font-semibold">Permanente</span>
                       )}
                     </td>
                     <td className="p-3">
@@ -305,6 +279,10 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
                         <span className="rounded-full bg-rose-950/60 border border-rose-800 px-2.5 py-1 text-[10px] font-semibold text-rose-300">
                           Expirado
                         </span>
+                      ) : isCancelled ? (
+                        <span className="rounded-full bg-zinc-800 border border-zinc-700 px-2.5 py-1 text-[10px] font-semibold text-zinc-400">
+                          Cancelado
+                        </span>
                       ) : (
                         <span className="rounded-full bg-amber-950/60 border border-amber-800 px-2.5 py-1 text-[10px] font-semibold text-amber-300">
                           Aguardando
@@ -312,7 +290,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
                       )}
                     </td>
                     <td className="p-3 text-right">
-                      {!isPaid && !isExpired && (
+                      {canConfirm && (
                         <button
                           onClick={() => confirmOrder(ord.id)}
                           disabled={actionLoading === ord.id}
