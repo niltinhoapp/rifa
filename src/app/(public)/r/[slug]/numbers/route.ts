@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { normalizePublicRaffleNumbers } from "@/lib/raffles/public-numbers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -44,7 +45,7 @@ export async function GET(
   }
 
   return NextResponse.json(
-    { ok: true, numbers: numbers ?? [] },
+    { ok: true, numbers: normalizePublicRaffleNumbers(numbers ?? []) },
     {
       headers: {
         "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",

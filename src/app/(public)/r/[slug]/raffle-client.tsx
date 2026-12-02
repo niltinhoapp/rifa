@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { normalizePublicRaffleNumbers } from "@/lib/raffles/public-numbers";
 
 type Raffle = {
   title: string;
@@ -98,7 +99,7 @@ export default function RaffleClient({
       });
       const json = await res.json().catch(() => null);
       if (json?.ok && Array.isArray(json.numbers)) {
-        setLiveNumbers(json.numbers);
+        setLiveNumbers(normalizePublicRaffleNumbers(json.numbers) as RaffleNumber[]);
       }
     } catch {
       // silencioso

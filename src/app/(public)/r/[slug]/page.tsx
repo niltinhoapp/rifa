@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { supabaseServer } from "@/lib/supabase/server";
+import { normalizePublicRaffleNumbers } from "@/lib/raffles/public-numbers";
 import RaffleClient from "./raffle-client";
 
 export const dynamic = "force-dynamic";
@@ -81,6 +82,8 @@ export default async function RifaPage({ params }: PageProps) {
     .in("status", ["free", "reserved", "paid"])
     .order("number", { ascending: true });
 
+  const normalizedNumbers = normalizePublicRaffleNumbers(numbers ?? []);
+
   return (
     <RaffleClient
       raffle={{
@@ -94,7 +97,7 @@ export default async function RifaPage({ params }: PageProps) {
         prizeTitle: raffle.prize_title,
         prizeDescription: raffle.prize_description,
       }}
-      numbers={numbers ?? []}
+      numbers={normalizedNumbers as any}
     />
   );
 }

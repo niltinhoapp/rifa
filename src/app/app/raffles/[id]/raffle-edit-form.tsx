@@ -54,6 +54,7 @@ export default function RaffleEditForm({ raffle }: { raffle: Raffle }) {
   useEffect(() => {
     // mantém valor padrão ao trocar unit
     if (reserveUnit === "minutes" && (!reserveValue || reserveValue < 1)) setReserveValue(30);
+    if (reserveUnit === "hours" && (!reserveValue || reserveValue < 1)) setReserveValue(24);
     if (reserveUnit === "days" && (!reserveValue || reserveValue < 1)) setReserveValue(3);
     if (reserveUnit === "until_draw") setReserveValue(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -198,6 +199,7 @@ export default function RaffleEditForm({ raffle }: { raffle: Raffle }) {
                 value={reserveUnit}
                 onChange={(e) => setReserveUnit(e.target.value)}
               >
+                <option value="hours">Horas</option>
                 <option value="minutes">Minutos</option>
                 <option value="days">Dias</option>
                 <option value="until_draw">Até o sorteio</option>

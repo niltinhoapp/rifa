@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { supabaseSSR } from "@/lib/supabase/ssr";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
 
 function isUuid(v: string) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
@@ -38,11 +40,10 @@ export async function GET(
     );
   }
 
-  // 2) Busca os números (limite pra evitar payload gigante)
-  // Se precisar paginação depois, trocamos por range(page*size, ...)
+  // 2) Busca os números
   const { data: numbers, error: nErr } = await sb
     .from("raffle_numbers")
-    .select("number,status,locked_until,buyer_name,buyer_phone,confirmed_at")
+    .select("number,status,locked_until,buyer_name,buyer_phone,confirmed_at,order_id")
     .eq("raffle_id", raffle.id)
     .order("number", { ascending: true })
     .limit(5000);
@@ -51,5 +52,14 @@ export async function GET(
     return NextResponse.json({ ok: false, message: nErr.message }, { status: 400 });
   }
 
-  return NextResponse.json({ ok: true, raffle, numbers: numbers ?? [] });
+  return NextResponse.json(
+    { ok: true, raffle, numbers: numbers ?? [] },
+    {
+      headers: {
+        "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",
+        Pragma: "no-cache",
+        Expires: "0",
+      },
+    }
+  );
 }
