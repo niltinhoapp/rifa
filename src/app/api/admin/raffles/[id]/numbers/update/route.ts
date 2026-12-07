@@ -17,6 +17,24 @@ function isFutureIso(iso: string | null | undefined): boolean {
   return Number.isFinite(ts) && ts > Date.now();
 }
 
+function mapRpcErrorStatus(message: string): number {
+  const lower = message.toLowerCase();
+  if (lower.includes("não autorizado")) return 403;
+  if (lower.includes("não encontrado")) return 404;
+  if (
+    lower.includes("recusada") ||
+    lower.includes("expirou") ||
+    lower.includes("liberada") ||
+    lower.includes("reatribuída") ||
+    lower.includes("divergência") ||
+    lower.includes("inconsistência") ||
+    lower.includes("cancelado")
+  ) {
+    return 409;
+  }
+  return 400;
+}
+
 export async function POST(req: Request, { params }: Ctx) {
   const { id } = await params;
 
@@ -49,21 +67,35 @@ export async function POST(req: Request, { params }: Ctx) {
 
   const { data: raffle, error: raffleError } = await sb
     .from("raffles")
-    .select("id")
+    .select("id, workspace_id")
     .eq("id", id)
     .single();
 
   if (raffleError || !raffle) {
     return NextResponse.json(
-      { ok: false, message: "Rifa não encontrada" },
+      { ok: false, message: "Rifa não encontrada ou acesso não autorizado" },
       { status: 404 }
+    );
+  }
+
+  // Validação explícita de papel administrativo no workspace da rifa
+  const { data: membership } = await sb
+    .from("workspace_members")
+    .select("role")
+    .eq("workspace_id", raffle.workspace_id)
+    .eq("user_id", auth.user.id)
+    .maybeSingle();
+
+  if (!membership || !["owner", "admin"].includes(membership.role)) {
+    return NextResponse.json(
+      { ok: false, message: "Acesso não autorizado: usuário não possui papel administrativo nesta organização." },
+      { status: 403 }
     );
   }
 
   const nowIso = new Date().toISOString();
   const expires24hIso = new Date(Date.now() + TWENTY_FOUR_HOURS_MS).toISOString();
 
-  // Aplica o prazo padrão de 24 horas a todas as cotas reservadas que estejam sem locked_until
   if (action === "apply_24h_all") {
     const { data, error } = await sb
       .from("raffle_numbers")
@@ -87,7 +119,6 @@ export async function POST(req: Request, { params }: Ctx) {
     });
   }
 
-  // Libera todas as reservas vencidas (> 24 horas) de volta para livre
   if (action === "release_expired") {
     const { data, error } = await sb
       .from("raffle_numbers")
@@ -126,7 +157,7 @@ export async function POST(req: Request, { params }: Ctx) {
 
   const { data: current, error: currentErr } = await sb
     .from("raffle_numbers")
-    .select("number,status,locked_until,buyer_name,buyer_phone,order_id")
+    .select("number,status,locked_until,buyer_name,buyer_phone,order_id,reservation_version")
     .eq("raffle_id", raffle.id)
     .eq("number", number)
     .maybeSingle();
@@ -195,8 +226,46 @@ export async function POST(req: Request, { params }: Ctx) {
   }
 
   if (action === "confirm") {
+    // REGRA DE NEGÓCIO: Se o número pertence a um pedido, confirma o PEDIDO INTEIRO
+    // em uma única operação transacional (`confirm_order_manual`), sem fallback parcial.
+    if (body.expected_order_id !== current.order_id ||
+        (current.order_id === null && body.reservation_version !== current.reservation_version)) {
+      return NextResponse.json({ ok: false, message: "A reserva mudou. Confira novamente antes de confirmar." }, { status: 409 });
+    }
+    if (current.order_id) {
+      const allowExpired = Boolean(body?.force ?? body?.allow_expired);
+      const { data: rpcRows, error: rpcErr } = await sb.rpc("confirm_order_manual", {
+        p_order_id: current.order_id,
+        p_admin_id: auth.user.id,
+        p_allow_expired: allowExpired,
+      });
+
+      if (rpcErr) {
+        const message = rpcErr.message || "Falha ao confirmar pagamento do pedido.";
+        return NextResponse.json(
+          { ok: false, message },
+          { status: mapRpcErrorStatus(message) }
+        );
+      }
+
+      const result = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+      return NextResponse.json({
+        ok: true,
+        confirmed_via_order: true,
+        order_id: result?.order_id ?? current.order_id,
+        numbers_confirmed: result?.numbers_confirmed ?? 0,
+        already_confirmed: Boolean(result?.already_confirmed),
+      });
+    }
+
+    // RESERVA MANUAL AVULSA (sem pedido vinculado): preserva confirmação individual idempotente
     if (current.status === "paid") {
-      return NextResponse.json({ ok: true, already_confirmed: true });
+      return NextResponse.json({
+        ok: true,
+        confirmed_via_order: false,
+        numbers_confirmed: 1,
+        already_confirmed: true,
+      });
     }
 
     const inputName = String(body?.buyer_name ?? "").trim();
@@ -211,27 +280,6 @@ export async function POST(req: Request, { params }: Ctx) {
       );
     }
 
-    // Se a cota está vinculada a um pedido único, tenta confirmar atomicamente pela RPC
-    if (current.order_id) {
-      const { data: siblings } = await sb
-        .from("raffle_numbers")
-        .select("number")
-        .eq("raffle_id", raffle.id)
-        .eq("order_id", current.order_id);
-
-      if (siblings && siblings.length === 1) {
-        const { error: rpcErr } = await sb.rpc("confirm_order_manual", {
-          p_order_id: current.order_id,
-          p_admin_id: auth.user.id,
-        });
-
-        if (!rpcErr) {
-          return NextResponse.json({ ok: true, confirmed_via_order: true });
-        }
-      }
-    }
-
-    // Confirma diretamente a cota (reservas manuais sem order_id, pedidos expirados ou cota individual)
     const { data, error } = await sb
       .from("raffle_numbers")
       .update({
@@ -244,6 +292,8 @@ export async function POST(req: Request, { params }: Ctx) {
       })
       .eq("raffle_id", raffle.id)
       .eq("number", number)
+      .is("order_id", null)
+      .eq("reservation_version", current.reservation_version)
       .neq("status", "paid")
       .select("number")
       .maybeSingle();
@@ -254,12 +304,17 @@ export async function POST(req: Request, { params }: Ctx) {
 
     if (!data) {
       return NextResponse.json(
-        { ok: false, message: "Não foi possível confirmar o pagamento desta cota." },
+        { ok: false, message: "Não foi possível confirmar o pagamento desta cota avulsa." },
         { status: 409 }
       );
     }
 
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({
+      ok: true,
+      confirmed_via_order: false,
+      numbers_confirmed: 1,
+      already_confirmed: false,
+    });
   }
 
   // action === "free"

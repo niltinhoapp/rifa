@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
-import { supabaseServer } from "@/lib/supabase/server";
+import { supabasePublic } from "@/lib/supabase/public";
+import { formatBRL } from "@/lib/raffles/money";
 import { normalizePublicRaffleNumbers } from "@/lib/raffles/public-numbers";
 import RaffleClient from "./raffle-client";
 
@@ -10,20 +11,28 @@ type PageProps = {
   params: Promise<{ slug: string }>;
 };
 
-const DAHORA_SLUG = "dahora-motos-eletricas";
-const DAHORA_URL = "https://rifa-es8i.onrender.com/r/dahora-motos-eletricas";
-const R20_PRIME_IMAGE = "https://rifa-es8i.onrender.com/imagens/R-20.jpeg";
-
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params;
+  const sb = supabasePublic();
 
-  // Esta primeira campanha é um teste interno. Somente ela recebe a identidade
-  // pública da Dahora; as demais rotas continuam herdando os metadados globais.
-  if (slug !== DAHORA_SLUG) return {};
+  const { data: raffle } = await sb
+    .from("raffles")
+    .select("title,prize_title,description,price_cents,total_numbers,status")
+    .eq("slug", slug)
+    .eq("status", "active")
+    .maybeSingle();
 
-  const title = "DAHORA MOTOS ELÉTRICAS | Concorra à Moto Elétrica R20 PRIME";
+  if (!raffle) {
+    return {
+      title: "Campanha não encontrada",
+    };
+  }
+
+  const prize = raffle.prize_title?.trim() || raffle.title;
+  const title = `${raffle.title} | ${prize}`;
   const description =
-    "Escolha seus números da sorte e concorra a uma Moto Elétrica R20 PRIME. São 500 números disponíveis por R$ 25,00 cada.";
+    raffle.description?.trim() ||
+    `Escolha seus números e concorra a ${prize}. ${raffle.total_numbers} números por ${formatBRL(raffle.price_cents)} cada.`;
 
   return {
     title,
@@ -31,22 +40,13 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
     openGraph: {
       type: "website",
       locale: "pt_BR",
-      url: DAHORA_URL,
-      siteName: "DAHORA MOTOS ELÉTRICAS",
       title,
       description,
-      images: [
-        {
-          url: R20_PRIME_IMAGE,
-          alt: "Moto Elétrica R20 PRIME da Dahora Motos Elétricas",
-        },
-      ],
     },
     twitter: {
       card: "summary_large_image",
       title,
       description,
-      images: [R20_PRIME_IMAGE],
     },
   };
 }
@@ -54,33 +54,34 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 export default async function RifaPage({ params }: PageProps) {
   const { slug } = await params;
 
-  const sb = await supabaseServer();
+  const sb = supabasePublic();
 
   const { data: raffle, error: raffleErr } = await sb
     .from("raffles")
-    .select("id,title,description,price_cents,total_numbers,slug,status,reserve_minutes,payment_instructions,prize_title,prize_description")
+    .select(
+      "title,description,price_cents,total_numbers,slug,status,payment_instructions,prize_title,prize_description,pix_key"
+    )
     .eq("slug", slug)
+    .eq("status", "active")
     .single();
 
   if (raffleErr || !raffle) {
     return (
-      <main className="max-w-3xl mx-auto p-6">
-        <h1 className="text-xl font-bold">Rifa não encontrada</h1>
-        <pre className="mt-3 text-xs whitespace-pre-wrap rounded-xl border p-3">
-          slug: {slug}{"\n"}
-          raffleErr: {raffleErr ? JSON.stringify(raffleErr, null, 2) : "null"}{"\n"}
-          raffle: {raffle ? "FOUND" : "null"}
-        </pre>
+      <main className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 text-center space-y-2">
+          <h1 className="text-xl font-bold">Campanha não encontrada</h1>
+          <p className="text-sm text-zinc-400">
+            Verifique se o link da rifa está correto ou se a campanha ainda está ativa.
+          </p>
+        </div>
       </main>
     );
   }
 
-  const { data: numbers } = await sb
-    .from("raffle_numbers")
-    .select("number,status,locked_until,buyer_name")
-    .eq("raffle_id", raffle.id)
-    .in("status", ["free", "reserved", "paid"])
-    .order("number", { ascending: true });
+  // Lê estritamente (number, status) via RPC pública sem acesso direto à tabela raffle_numbers
+  const { data: numbers } = await sb.rpc("get_public_raffle_numbers", {
+    p_raffle_slug: raffle.slug,
+  });
 
   const normalizedNumbers = normalizePublicRaffleNumbers(numbers ?? []);
 
@@ -92,12 +93,12 @@ export default async function RifaPage({ params }: PageProps) {
         slug: raffle.slug,
         priceCents: raffle.price_cents,
         totalNumbers: raffle.total_numbers,
-        reserveMinutes: raffle.reserve_minutes,
         paymentInstructions: raffle.payment_instructions,
         prizeTitle: raffle.prize_title,
         prizeDescription: raffle.prize_description,
+        pixKey: raffle.pix_key,
       }}
-      numbers={normalizedNumbers as any}
+      numbers={normalizedNumbers}
     />
   );
 }

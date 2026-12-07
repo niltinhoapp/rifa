@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { formatBRL, padRaffleNumber } from "@/lib/raffles/money";
 
 type NumRow = {
   number: number;
@@ -9,24 +10,29 @@ type NumRow = {
   buyer_name: string | null;
   buyer_phone: string | null;
   confirmed_at: string | null;
-  order_id?: string | null;
+  order_id: string | null;
+  reservation_version: string;
+};
+
+type OrderSummary = {
+  id: string;
+  public_token: string;
+  total_cents: number;
+  status: string;
+  expires_at: string;
+  numbers: number[];
 };
 
 type RaffleMeta = {
   id: string;
   total_numbers: number;
+  price_cents?: number | null;
   slug: string;
   status: string | null;
   reserve_unit: string | null;
   reserve_value: number | null;
   draw_date: string | null;
 };
-
-function padNumber(n: number, total: number = 500) {
-  if (total >= 1000) return String(n).padStart(4, "0");
-  if (total >= 100) return String(n).padStart(3, "0");
-  return String(n).padStart(2, "0");
-}
 
 function isLocked(lockedUntil: string | null) {
   if (!lockedUntil) return false;
@@ -60,8 +66,9 @@ function reserveRuleLabel(_r: RaffleMeta | null) {
 export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
   const [loading, setLoading] = useState(true);
   const [numbers, setNumbers] = useState<NumRow[]>([]);
+  const [ordersById, setOrdersById] = useState<Record<string, OrderSummary>>({});
   const [raffle, setRaffle] = useState<RaffleMeta | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
   const [batchLoading, setBatchLoading] = useState(false);
 
   const [filter, setFilter] = useState<"all" | "free" | "reserved" | "expired" | "confirmed">("all");
@@ -73,8 +80,8 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [saving, setSaving] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
-  // tick para atualizar contadores em tempo real
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const t = setInterval(() => setTick((x) => x + 1), 1000);
@@ -92,13 +99,15 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
       const data = await res.json().catch(() => null);
 
       if (!res.ok) {
-        setMsg(data?.message ?? "Falha ao carregar números");
+        setMsg({ text: data?.message ?? "Falha ao carregar números", type: "error" });
         setNumbers([]);
+        setOrdersById({});
         setRaffle(null);
         return;
       }
 
       setNumbers(data?.numbers ?? []);
+      setOrdersById(data?.orders_by_id ?? {});
       setRaffle(data?.raffle ?? null);
     } finally {
       setLoading(false);
@@ -107,6 +116,9 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
 
   useEffect(() => {
     load();
+    const onSync = () => load();
+    window.addEventListener("raffle-data-changed", onSync);
+    return () => window.removeEventListener("raffle-data-changed", onSync);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [raffleId]);
 
@@ -169,22 +181,23 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
     setSel(n);
     setName(n.buyer_name ?? "");
     setPhone(n.buyer_phone ?? "");
+    setModalError(null);
     setOpen(true);
-    setMsg(null);
   }
 
-  async function act(action: "reserve" | "confirm" | "free") {
+  async function act(action: "reserve" | "confirm" | "free", allowExpired = false) {
     if (!sel) return;
     if (action === "reserve" && (!name.trim() || !phone.trim())) {
-      setMsg("Informe nome e telefone para reservar.");
+      setModalError("Informe nome e telefone para reservar.");
       return;
     }
-    if (action === "confirm" && !name.trim() && !sel.buyer_name?.trim()) {
-      setMsg("Informe o nome do comprador para confirmar o pagamento.");
+    if (action === "confirm" && !sel.order_id && !name.trim() && !sel.buyer_name?.trim()) {
+      setModalError("Informe o nome do comprador para confirmar o pagamento avulso.");
       return;
     }
 
     setSaving(true);
+    setModalError(null);
     setMsg(null);
     try {
       const res = await fetch(`/api/admin/raffles/${raffleId}/numbers/update`, {
@@ -196,18 +209,41 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
           number: sel.number,
           buyer_name: name,
           buyer_phone: phone,
+          allow_expired: allowExpired,
+          expected_order_id: sel.order_id,
+          reservation_version: sel.reservation_version,
         }),
       });
 
       const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        setMsg(data?.message ?? "Falha ao salvar");
+      if (!res.ok || !data?.ok) {
+        const errText = data?.message ?? "Falha ao executar operação.";
+        if (action === "confirm" && res.status === 409) {
+          setOpen(false);
+          await load();
+        }
+        setModalError(errText);
+        setMsg({ text: errText, type: "error" });
         return;
+      }
+
+      if (action === "confirm") {
+        setMsg({
+          text: data.confirmed_via_order
+            ? data.already_confirmed
+              ? `Pedido já estava confirmado (${data.numbers_confirmed} número(s)).`
+              : `Pedido inteiro confirmado com sucesso! ${data.numbers_confirmed} número(s) marcados como pagos.`
+            : data.already_confirmed
+            ? `Número ${padRaffleNumber(sel.number, total)} já estava pago.`
+            : `Pagamento avulso do número ${padRaffleNumber(sel.number, total)} confirmado!`,
+          type: "success",
+        });
       }
 
       setOpen(false);
       setSel(null);
       await load();
+      window.dispatchEvent(new Event("raffle-data-changed"));
     } finally {
       setSaving(false);
     }
@@ -233,29 +269,40 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
 
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setMsg(data?.message ?? "Falha ao executar ação em lote");
+        setMsg({ text: data?.message ?? "Falha ao executar ação em lote", type: "error" });
         return;
       }
 
       if (action === "apply_24h_all") {
-        setMsg(`Regra de 24h aplicada em ${data?.updated_count ?? 0} cota(s) reservada(s).`);
+        setMsg({
+          text: `Regra de 24h aplicada em ${data?.updated_count ?? 0} cota(s) reservada(s).`,
+          type: "success",
+        });
       } else {
-        setMsg(`${data?.released_count ?? 0} cota(s) expirada(s) liberada(s) para venda.`);
+        setMsg({
+          text: `${data?.released_count ?? 0} cota(s) expirada(s) liberada(s) para venda.`,
+          type: "success",
+        });
       }
       await load();
+      window.dispatchEvent(new Event("raffle-data-changed"));
     } finally {
       setBatchLoading(false);
     }
   }
 
   const total = raffle?.total_numbers ?? 100;
+  const linkedOrder = sel?.order_id ? ordersById[sel.order_id] ?? null : null;
+  const linkedOrderExpired =
+    linkedOrder !== null && new Date(linkedOrder.expires_at).getTime() <= Date.now();
+  const selIsExpired = sel ? isExpiredReserved(sel) || linkedOrderExpired : false;
 
   return (
     <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="text-lg font-semibold">
-            Números ({total >= 100 ? `001–${padNumber(total, total)}` : `01–${total}`})
+            Números ({padRaffleNumber(1, total)}–{padRaffleNumber(total, total)})
           </div>
 
           <div className="text-xs text-zinc-400 mt-1">
@@ -396,32 +443,45 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
           }
 
           return (
-            <div
+            <button
+              type="button"
               key={n.number}
               onClick={() => openModal(n)}
               className={`${base} ${cls}`}
               title={title}
             >
-              {padNumber(n.number, total)}
-            </div>
+              {padRaffleNumber(n.number, total)}
+            </button>
           );
         })}
       </div>
 
       {loading && <div className="mt-4 text-sm text-zinc-400">Carregando...</div>}
       {msg && (
-        <div className="mt-4 text-sm rounded-xl border border-zinc-800 bg-zinc-950/40 p-3">
-          {msg}
+        <div
+          role={msg.type === "error" ? "alert" : "status"}
+          className={`mt-4 text-sm rounded-xl border p-3 ${
+            msg.type === "success"
+              ? "border-emerald-800 bg-emerald-950/40 text-emerald-200"
+              : "border-rose-800 bg-rose-950/40 text-rose-200"
+          }`}
+        >
+          {msg.text}
         </div>
       )}
 
       {open && sel && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Gerenciar número ${padRaffleNumber(sel.number, total)}`}
+            className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-5"
+          >
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="text-lg font-bold">
-                  Número {padNumber(sel.number, total)}
+                  Número {padRaffleNumber(sel.number, total)}
                 </div>
 
                 <div className="text-xs text-zinc-400 mt-1">
@@ -444,13 +504,10 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
                     <span className="text-amber-200"> • sem prazo definido</span>
                   ) : null}
                 </div>
-
-                <div className="text-xs text-zinc-500 mt-1">
-                  Regra de reserva: {reserveRuleLabel(raffle)}
-                </div>
               </div>
 
               <button
+                type="button"
                 onClick={() => setOpen(false)}
                 className="rounded-xl border border-zinc-800 bg-white/5 px-3 py-2 text-sm hover:bg-white/10"
               >
@@ -458,12 +515,62 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
               </button>
             </div>
 
+            {/* Resumo explícito do pedido ou da reserva avulsa ANTES da confirmação */}
+            {linkedOrder ? (
+              <div className="mt-4 rounded-xl border border-emerald-800/60 bg-emerald-950/25 p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-emerald-300">
+                    Pedido vinculado #{linkedOrder.public_token.slice(0, 8)}
+                  </span>
+                  <span className="font-bold text-white text-sm">
+                    Total: {formatBRL(linkedOrder.total_cents)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-zinc-400 block mb-1">
+                    Números envolvidos neste pedido ({linkedOrder.numbers.length}):
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {linkedOrder.numbers.map((n) => (
+                      <span
+                        key={n}
+                        className="rounded bg-zinc-900 border border-emerald-700/40 px-2 py-0.5 font-mono font-bold text-emerald-200"
+                      >
+                        {padRaffleNumber(n, total)}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <p className="text-zinc-300">
+                  A confirmação nesta aba dará baixa no <b>pedido inteiro</b>, no pagamento e em todos os números acima.
+                </p>
+              </div>
+            ) : sel.status !== "paid" ? (
+              <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-300 space-y-1">
+                <div className="font-semibold text-zinc-100">
+                  Reserva manual avulsa (sem pedido vinculado)
+                </div>
+                <div>
+                  Número envolvido:{" "}
+                  <span className="font-mono font-bold text-emerald-300">
+                    {padRaffleNumber(sel.number, total)}
+                  </span>
+                  {raffle?.price_cents ? (
+                    <>
+                      {" "}• Total: <b className="text-white">{formatBRL(raffle.price_cents)}</b>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
             <div className="mt-4 grid gap-3">
               <div>
                 <label className="text-xs text-zinc-400">Nome</label>
                 <input
-                  className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-900/40 px-3 py-2 text-sm outline-none"
+                  className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-900/40 px-3 py-2 text-sm outline-none disabled:opacity-60"
                   value={name}
+                  disabled={Boolean(linkedOrder)}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Ex: João"
                 />
@@ -472,30 +579,35 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
               <div>
                 <label className="text-xs text-zinc-400">Telefone</label>
                 <input
-                  className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-900/40 px-3 py-2 text-sm outline-none"
+                  className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-900/40 px-3 py-2 text-sm outline-none disabled:opacity-60"
                   value={phone}
+                  disabled={Boolean(linkedOrder)}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="(xx) 9xxxx-xxxx"
                 />
               </div>
 
-              <div className="text-xs text-zinc-500">
-                Confirmar pagamento marca a cota como paga (verde) e exibe o comprador na lista pública.
-              </div>
-
               <div className="mt-2 flex flex-wrap gap-2">
                 {sel.status !== "paid" && (
                   <button
+                    type="button"
                     disabled={saving}
-                    onClick={() => act("confirm")}
+                    onClick={() => act("confirm", selIsExpired)}
                     className="rounded-xl border border-emerald-700/60 bg-emerald-950/50 px-4 py-2 text-sm font-semibold text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-60"
                   >
-                    {saving ? "..." : "Confirmar pagamento"}
+                    {saving
+                      ? "..."
+                      : linkedOrder
+                      ? selIsExpired
+                        ? `Confirmar pedido vencido (${formatBRL(linkedOrder.total_cents)})`
+                        : `Confirmar pedido (${formatBRL(linkedOrder.total_cents)})`
+                      : "Confirmar pagamento avulso"}
                   </button>
                 )}
 
-                {sel.status !== "paid" && (
+                {sel.status !== "paid" && !linkedOrder && (
                   <button
+                    type="button"
                     disabled={saving}
                     onClick={() => act("reserve")}
                     className="rounded-xl border border-amber-700/40 bg-amber-950/30 px-4 py-2 text-sm font-semibold text-amber-200 hover:bg-amber-950/45 disabled:opacity-60"
@@ -506,6 +618,7 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
 
                 {sel.status === "reserved" && (
                   <button
+                    type="button"
                     disabled={saving}
                     onClick={() => act("free")}
                     className="rounded-xl border border-zinc-700 bg-white/5 px-4 py-2 text-sm font-semibold hover:bg-white/10 disabled:opacity-60"
@@ -515,9 +628,12 @@ export default function NumbersAdmin({ raffleId }: { raffleId: string }) {
                 )}
               </div>
 
-              {msg && (
-                <div className="mt-2 text-sm rounded-xl border border-zinc-800 bg-zinc-900/30 p-3">
-                  {msg}
+              {modalError && (
+                <div
+                  role="alert"
+                  className="mt-2 text-xs rounded-xl border border-rose-800 bg-rose-950/40 p-3 text-rose-200"
+                >
+                  {modalError}
                 </div>
               )}
             </div>

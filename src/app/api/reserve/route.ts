@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { supabaseSSR } from "@/lib/supabase/ssr";
+import { supabasePublic } from "@/lib/supabase/public";
 
 export const runtime = "nodejs";
 
@@ -8,7 +8,7 @@ function onlyDigits(s: string) {
 }
 
 export async function POST(req: Request) {
-  const sb = await supabaseSSR();
+  const sb = supabasePublic();
 
   const body = await req.json().catch(() => null);
   const slug = String(body?.slug ?? "").trim();
@@ -32,11 +32,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, message: "Selecione pelo menos 1 número" }, { status: 400 });
   }
 
-  // Remove duplicados de forma determinística
   const uniqueNumbers = Array.from(new Set(numbers));
 
-  // 1) Chamada Transacional à RPC de Reserva com Validade Estrita de 24 Horas
-  // Bloqueio de linha FOR UPDATE determinístico no PostgreSQL
   const { data: rpcRows, error: rpcErr } = await sb.rpc("reserve_numbers_manual_24h", {
     p_raffle_slug: slug,
     p_buyer_name: name,
@@ -67,11 +64,11 @@ export async function POST(req: Request) {
     );
   }
 
-  // Busca instruções complementares de pagamento manual da rifa
   const { data: raffleMeta } = await sb
     .from("raffles")
-    .select("payment_instructions, payment_mode")
+    .select("pix_key, payment_instructions, payment_mode")
     .eq("slug", slug)
+    .eq("status", "active")
     .single();
 
   return NextResponse.json({
@@ -82,6 +79,7 @@ export async function POST(req: Request) {
     expires_at: reservation.expires_at,
     total_cents: reservation.total_cents,
     numbers: uniqueNumbers,
+    pix_key: raffleMeta?.pix_key ?? null,
     payment_instructions: raffleMeta?.payment_instructions ?? null,
   });
 }

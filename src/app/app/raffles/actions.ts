@@ -4,90 +4,48 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { supabaseSSR } from "@/lib/supabase/ssr";
 import { getActiveWorkspace } from "@/lib/workspace";
-
-function slugify(input: string) {
-  return (input ?? "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/(^-|-$)/g, "");
-}
-
-function parseBRLtoCents(v: string) {
-  const raw = (v ?? "").trim();
-  if (!raw) return 0;
-  const normalized = raw.replace(/\./g, "").replace(",", ".");
-  const n = Number(normalized);
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(n * 100);
-}
+import { parseBRLToCents } from "@/lib/raffles/money";
 
 export async function createRaffleAction(formData: FormData) {
   const title = String(formData.get("title") ?? "").trim();
   const description = String(formData.get("description") ?? "").trim() || null;
-
-  // se sua tabela ainda NÃO tem prize, deixe null e não insira no insert (abaixo)
-  const prize = String(formData.get("prize") ?? "").trim() || null;
+  const prizeTitle = String(formData.get("prize_title") ?? formData.get("prize") ?? title).trim() || title;
+  const pixKey = String(formData.get("pix_key") ?? "").trim();
+  const creationKey = String(formData.get("creation_key") ?? "").trim() || null;
 
   const priceStr = String(formData.get("price") ?? "0");
-  const total_numbers = Number(formData.get("total_numbers") ?? 100);
-  const reserve_minutes = Number(formData.get("reserve_minutes") ?? 15);
+  const totalNumbers = Number(formData.get("total_numbers") ?? 100);
+  const priceCents = parseBRLToCents(priceStr);
 
-  if (!title) throw new Error("Título inválido");
-  const price_cents = parseBRLtoCents(priceStr);
+  if (title.length < 2) throw new Error("Título inválido");
+  if (priceCents <= 0) throw new Error("Valor por número inválido");
+  if (!Number.isInteger(totalNumbers) || totalNumbers < 1 || totalNumbers > 10000) {
+    throw new Error("Quantidade de números inválida");
+  }
+  if (pixKey.length < 3) throw new Error("Chave Pix inválida");
 
   const sb = await supabaseSSR();
   const { user, workspace } = await getActiveWorkspace();
   if (!user) redirect("/app/login");
-  if (!workspace) redirect("/app");
+  if (!workspace) redirect("/app/onboarding");
 
-  const base = slugify(title) || "rifa";
-  const suffix = Math.random().toString(36).slice(2, 6);
-  const slug = `${base}-${suffix}`;
+  const { data: rpcRows, error: rErr } = await sb.rpc("create_raffle_saas", {
+    p_workspace_id: workspace.id,
+    p_title: title,
+    p_prize_title: prizeTitle,
+    p_price_cents: priceCents,
+    p_total_numbers: totalNumbers,
+    p_pix_key: pixKey,
+    p_description: description,
+    p_payment_instructions: null,
+    p_creation_key: creationKey,
+  });
 
-  // ✅ cria rifa pegando id garantido
-  const { data: raffle, error: rErr } = await sb
-    .from("raffles")
-    .insert({
-      workspace_id: workspace.id,
-      title,
-      description,
-      // ⚠️ só deixe esta linha se a coluna prize EXISTIR no banco
-      prize,
-      slug,
-      price_cents,
-      total_numbers,
-      reserve_minutes,
-      status: "active",
-    })
-    .select("id")
-    .single();
-
-  if (rErr || !raffle?.id) {
+  const created = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+  if (rErr || !created?.raffle_id) {
     throw new Error(rErr?.message ?? "Falha ao criar rifa");
   }
 
-  const raffleId = raffle.id as string;
-
-  // cria números 1..N
-  const rows = Array.from({ length: total_numbers }, (_, i) => ({
-    raffle_id: raffleId,
-    number: i + 1,
-    status: "free",
-    locked_until: null,
-    buyer_name: null,
-    buyer_phone: null,
-    confirmed_at: null,
-  }));
-
-  const chunkSize = 500;
-  for (let i = 0; i < rows.length; i += chunkSize) {
-    const chunk = rows.slice(i, i + chunkSize);
-    const { error: nErr } = await sb.from("raffle_numbers").insert(chunk);
-    if (nErr) throw new Error(nErr.message);
-  }
-
   revalidatePath("/app/raffles");
-  redirect(`/app/raffles/${raffleId}`);
+  redirect(`/app/raffles/${created.raffle_id}`);
 }

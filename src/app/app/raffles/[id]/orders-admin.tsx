@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { formatBRL, padRaffleNumber } from "@/lib/raffles/money";
 
 type OrderItem = {
   id: string;
@@ -15,17 +16,6 @@ type OrderItem = {
   numbers: number[];
   has_reserved_numbers?: boolean;
 };
-
-function formatBRL(cents: number) {
-  return (Number(cents ?? 0) / 100).toLocaleString("pt-BR", {
-    style: "currency",
-    currency: "BRL",
-  });
-}
-
-function padNumber(n: number) {
-  return String(n).padStart(3, "0");
-}
 
 function msLeft(expiresAt: string) {
   const ts = new Date(expiresAt).getTime();
@@ -42,13 +32,23 @@ function formatCountdown(ms: number) {
   return `${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m ${String(ss).padStart(2, "0")}s`;
 }
 
-export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
+export default function OrdersAdmin({
+  raffleId,
+  totalNumbers = 500,
+}: {
+  raffleId: string;
+  totalNumbers?: number;
+}) {
   const [loading, setLoading] = useState(true);
   const [orders, setOrders] = useState<OrderItem[]>([]);
   const [filter, setFilter] = useState<"all" | "pending" | "paid" | "expired">("pending");
   const [search, setSearch] = useState("");
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    order: OrderItem;
+    force: boolean;
+  } | null>(null);
 
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -74,24 +74,21 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
 
   useEffect(() => {
     loadOrders();
+    const onSync = () => loadOrders();
+    window.addEventListener("raffle-data-changed", onSync);
+    return () => window.removeEventListener("raffle-data-changed", onSync);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [raffleId]);
 
-  async function confirmOrder(orderId: string, force = false) {
-    const label = force
-      ? "Este pedido já passou do prazo de 24h. Confirmar o pagamento e marcar as cotas ainda reservadas como pagas?"
-      : "Confirmar recebimento do pagamento manual para este pedido?";
-
-    if (!confirm(label)) return;
-
-    setActionLoading(orderId);
+  async function executeConfirmOrder(ord: OrderItem, force: boolean) {
+    setActionLoading(ord.id);
     setMsg(null);
     try {
       const res = await fetch("/api/admin/orders/confirm", {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ order_id: orderId, force }),
+        body: JSON.stringify({ order_id: ord.id, force }),
       });
 
       const data = await res.json().catch(() => null);
@@ -101,11 +98,15 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
         return;
       }
 
+      setPendingConfirm(null);
       setMsg({
-        text: `Pedido confirmado com sucesso! ${data.numbers_confirmed} cota(s) marcadas como pagas.`,
+        text: data.already_confirmed
+          ? `Pedido #${ord.public_token.slice(0, 8)} já estava confirmado (${data.numbers_confirmed} número(s)).`
+          : `Pedido #${ord.public_token.slice(0, 8)} confirmado com sucesso! ${data.numbers_confirmed} número(s) marcados como pagos (${formatBRL(ord.total_cents)}).`,
         type: "success",
       });
       await loadOrders();
+      window.dispatchEvent(new Event("raffle-data-changed"));
     } catch (e: any) {
       setMsg({ text: e?.message ?? "Erro na requisição", type: "error" });
     } finally {
@@ -115,7 +116,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
 
   async function releaseOrderNumbers(ord: OrderItem) {
     if (!ord.numbers.length) return;
-    if (!confirm(`Liberar ${ord.numbers.length} cota(s) reservadas deste pedido expirado?`)) return;
+    if (!confirm(`Liberar ${ord.numbers.length} número(s) reservados deste pedido expirado?`)) return;
 
     setActionLoading(ord.id);
     setMsg(null);
@@ -132,12 +133,13 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
       }
 
       setMsg({
-        text: `${released} cota(s) liberada(s) de volta para venda.`,
+        text: `${released} número(s) liberado(s) de volta para venda.`,
         type: "success",
       });
       await loadOrders();
+      window.dispatchEvent(new Event("raffle-data-changed"));
     } catch (e: any) {
-      setMsg({ text: e?.message ?? "Erro ao liberar cotas", type: "error" });
+      setMsg({ text: e?.message ?? "Erro ao liberar números", type: "error" });
     } finally {
       setActionLoading(null);
     }
@@ -174,22 +176,24 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
         const matchesName = o.buyer_name.toLowerCase().includes(q);
         const matchesPhone = o.buyer_phone.includes(q);
         const matchesToken = o.public_token.toLowerCase().includes(q);
-        const matchesNumber = o.numbers.some((n) => String(n).includes(q) || padNumber(n).includes(q));
+        const matchesNumber = o.numbers.some(
+          (n) => String(n).includes(q) || padRaffleNumber(n, totalNumbers).includes(q)
+        );
         return matchesName || matchesPhone || matchesToken || matchesNumber;
       }
 
       return true;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orders, filter, search, tick]);
+  }, [orders, filter, search, tick, totalNumbers]);
 
   return (
     <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-4">
         <div>
-          <h2 className="text-lg font-bold text-zinc-100">Gestão de Pedidos e Reservas (Regra 24h)</h2>
+          <h2 className="text-lg font-bold text-zinc-100">Pedidos (Pix manual • Regra 24h)</h2>
           <p className="text-xs text-zinc-400 mt-0.5">
-            Confira o comprovante enviado no WhatsApp e confirme o pedido dentro do prazo de 24 horas para marcar as cotas como pagas.
+            Confira o recebimento no banco, localize o pedido e confirme o pagamento do pedido inteiro de uma só vez.
           </p>
         </div>
 
@@ -204,6 +208,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
 
       {msg && (
         <div
+          role={msg.type === "error" ? "alert" : "status"}
           className={`rounded-xl border p-3 text-xs ${
             msg.type === "success"
               ? "border-emerald-800 bg-emerald-950/40 text-emerald-200"
@@ -274,7 +279,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
             <tr>
               <th className="p-3">Pedido / Token</th>
               <th className="p-3">Comprador</th>
-              <th className="p-3">Cotas</th>
+              <th className="p-3">Números</th>
               <th className="p-3">Total</th>
               <th className="p-3">Validade (24h)</th>
               <th className="p-3">Status</th>
@@ -296,7 +301,9 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
                 const isExpired = ord.status === "expired" || (ord.status === "pending" && left <= 0);
                 const canConfirmNormal = ord.status === "pending" && left > 0;
                 const canRecoverExpired =
-                  ord.status === "pending" && left <= 0 && Boolean(ord.has_reserved_numbers);
+                  (ord.status === "pending" || ord.status === "expired") &&
+                  left <= 0 &&
+                  Boolean(ord.has_reserved_numbers);
 
                 return (
                   <tr key={ord.id} className="hover:bg-white/[0.02] transition">
@@ -321,7 +328,7 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
                             key={n}
                             className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-zinc-200 font-semibold"
                           >
-                            {padNumber(n)}
+                            {padRaffleNumber(n, totalNumbers)}
                           </span>
                         ))}
                       </div>
@@ -364,28 +371,31 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
                     <td className="p-3 text-right">
                       {canConfirmNormal && (
                         <button
-                          onClick={() => confirmOrder(ord.id, false)}
+                          type="button"
+                          onClick={() => setPendingConfirm({ order: ord, force: false })}
                           disabled={actionLoading === ord.id}
                           className="rounded-xl border border-emerald-700 bg-emerald-600/30 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-600/50 transition disabled:opacity-50"
                         >
-                          {actionLoading === ord.id ? "Confirmando..." : "Confirmar Pagamento"}
+                          {actionLoading === ord.id ? "Confirmando..." : "Confirmar pagamento"}
                         </button>
                       )}
                       {canRecoverExpired && (
                         <div className="flex flex-wrap justify-end gap-1.5">
                           <button
-                            onClick={() => confirmOrder(ord.id, true)}
+                            type="button"
+                            onClick={() => setPendingConfirm({ order: ord, force: true })}
                             disabled={actionLoading === ord.id}
                             className="rounded-xl border border-emerald-700 bg-emerald-600/30 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-600/50 transition disabled:opacity-50"
                           >
-                            Confirmar pago
+                            Confirmar pedido vencido
                           </button>
                           <button
+                            type="button"
                             onClick={() => releaseOrderNumbers(ord)}
                             disabled={actionLoading === ord.id}
                             className="rounded-xl border border-rose-700/60 bg-rose-950/40 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-900/50 transition disabled:opacity-50"
                           >
-                            Liberar cotas
+                            Liberar números
                           </button>
                         </div>
                       )}
@@ -403,6 +413,78 @@ export default function OrdersAdmin({ raffleId }: { raffleId: string }) {
           </tbody>
         </table>
       </div>
+
+      {/* Modal de revisão explícita antes de confirmar pagamento (exibe total e todos os números) */}
+      {pendingConfirm && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirmar recebimento do pedido"
+            className="w-full max-w-md rounded-2xl border border-emerald-700/60 bg-zinc-950 p-5 space-y-4 shadow-2xl"
+          >
+            <div>
+              <h3 className="text-lg font-bold text-white">
+                Confirmar pagamento do pedido #{pendingConfirm.order.public_token.slice(0, 8)}
+              </h3>
+              <p className="text-xs text-zinc-400 mt-1">
+                {pendingConfirm.force
+                  ? "Este pedido passou do prazo de 24h. A confirmação só será aceita se todos os números originais ainda pertencerem a este pedido."
+                  : "A confirmação dará baixa atômica no pedido, no pagamento e em todos os números vinculados."}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-2 text-xs">
+              <div className="flex justify-between gap-2">
+                <span className="text-zinc-400">Comprador:</span>
+                <span className="font-semibold text-zinc-100">{pendingConfirm.order.buyer_name}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-zinc-400">Total do pedido:</span>
+                <span className="font-bold text-emerald-400 text-sm">
+                  {formatBRL(pendingConfirm.order.total_cents)}
+                </span>
+              </div>
+              <div>
+                <span className="text-zinc-400 block mb-1">
+                  Números envolvidos ({pendingConfirm.order.numbers.length}):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {pendingConfirm.order.numbers.map((n) => (
+                    <span
+                      key={n}
+                      className="rounded-md bg-emerald-950/60 border border-emerald-700/50 px-2 py-0.5 font-mono font-bold text-emerald-200"
+                    >
+                      {padRaffleNumber(n, totalNumbers)}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={actionLoading === pendingConfirm.order.id}
+                onClick={() => setPendingConfirm(null)}
+                className="rounded-xl border border-zinc-700 bg-white/5 px-4 py-2 text-xs font-semibold text-zinc-200 hover:bg-white/10"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading === pendingConfirm.order.id}
+                onClick={() => executeConfirmOrder(pendingConfirm.order, pendingConfirm.force)}
+                className="rounded-xl bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs font-bold text-zinc-950 disabled:opacity-50 transition"
+              >
+                {actionLoading === pendingConfirm.order.id
+                  ? "Confirmando..."
+                  : `Confirmar recebimento (${formatBRL(pendingConfirm.order.total_cents)})`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

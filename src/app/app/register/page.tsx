@@ -1,88 +1,105 @@
-"use client";
-
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { supabaseBrowser } from "@/lib/supabase/browser";
+import { redirect } from "next/navigation";
+import { supabaseServer } from "@/lib/supabase/server";
+import { registerAction } from "./actions";
 
-export default function RegisterPage() {
-  const router = useRouter();
-  const sb = supabaseBrowser();
+type RegisterPageProps = {
+  searchParams: Promise<{ e?: string; ok?: string }> | { e?: string; ok?: string };
+};
 
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [msg, setMsg] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  async function register() {
-    setMsg(null);
-    setLoading(true);
-    try {
-      const { data, error } = await sb.auth.signUp({
-        email: email.trim(),
-        password,
-      });
-
-      if (error) {
-        setMsg(error.message);
-        return;
-      }
-
-      // se confirmar email estiver ligado no Supabase, user pode vir null/sem sessão
-      if (!data.session) {
-        setMsg("Conta criada. Verifique seu e-mail para confirmar (se estiver habilitado).");
-        return;
-      }
-
-      router.push("/app");
-      router.refresh();
-    } finally {
-      setLoading(false);
-    }
+export default async function RegisterPage({ searchParams }: RegisterPageProps) {
+  const sb = await supabaseServer();
+  const { data } = await sb.auth.getUser();
+  if (data.user) {
+    redirect("/app");
   }
+
+  const params = await searchParams;
+  const error = params?.e;
+  const createdPendingConfirm = params?.ok === "1";
 
   return (
     <main className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-6">
-      <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
-        <h1 className="text-xl font-bold">Criar conta</h1>
-        <p className="text-sm text-zinc-400 mt-1">E-mail e senha.</p>
+      <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6">
+        <h1 className="text-2xl font-bold">Criar conta de organizador</h1>
+        <p className="text-sm text-zinc-400 mt-1">
+          Cadastre sua organização para criar e gerenciar suas próprias rifas.
+        </p>
 
-        <label className="block text-xs text-zinc-400 mt-4">E-mail</label>
-        <input
-          className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-950/40 px-3 py-2 text-sm outline-none"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          placeholder="seu@email.com"
-          autoComplete="email"
-        />
-
-        <label className="block text-xs text-zinc-400 mt-3">Senha (mín. 6)</label>
-        <input
-          type="password"
-          className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-950/40 px-3 py-2 text-sm outline-none"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder="••••••••"
-          autoComplete="new-password"
-        />
-
-        <button
-          onClick={register}
-          disabled={loading || email.trim().length < 5 || password.length < 6}
-          className="mt-4 w-full rounded-xl border border-zinc-700 bg-white/10 px-4 py-2 text-sm font-semibold hover:bg-white/15 disabled:opacity-60"
-        >
-          {loading ? "Criando..." : "Criar conta"}
-        </button>
-
-        {msg && (
-          <div className="mt-3 text-sm rounded-xl border border-zinc-800 bg-zinc-950/40 p-3">
-            {msg}
+        {error && (
+          <div role="alert" className="mt-4 rounded-xl border border-rose-800 bg-rose-950/40 p-3 text-sm text-rose-200">
+            {error}
           </div>
         )}
 
-        <div className="mt-4 text-sm">
-          <Link className="text-zinc-300 hover:underline" href="/app/login">
-            Voltar para login
+        {createdPendingConfirm ? (
+          <div className="mt-5 space-y-4">
+            <div className="rounded-xl border border-emerald-700 bg-emerald-950/40 p-4 text-sm text-emerald-200">
+              Conta criada com sucesso! Verifique seu e-mail para confirmar o acesso e depois entre no painel.
+            </div>
+            <Link
+              href="/app/login"
+              className="block w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 px-4 py-3 text-center text-sm font-bold text-zinc-950 transition"
+            >
+              Ir para o login
+            </Link>
+          </div>
+        ) : (
+          <form action={registerAction} className="mt-5 space-y-4">
+            <div>
+              <label htmlFor="workspace_name" className="block text-sm text-zinc-300">
+                Nome da organização / loja
+              </label>
+              <input
+                id="workspace_name"
+                name="workspace_name"
+                type="text"
+                required
+                minLength={2}
+                className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-3 text-sm text-white outline-none focus:border-emerald-500"
+                placeholder="Ex: Rifas do João"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="email" className="block text-sm text-zinc-300">E-mail</label>
+              <input
+                id="email"
+                name="email"
+                type="email"
+                autoComplete="email"
+                required
+                className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-3 text-sm text-white outline-none focus:border-emerald-500"
+                placeholder="voce@empresa.com"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="password" className="block text-sm text-zinc-300">Senha (mín. 6 caracteres)</label>
+              <input
+                id="password"
+                name="password"
+                type="password"
+                autoComplete="new-password"
+                required
+                minLength={6}
+                className="mt-1 w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-3 text-sm text-white outline-none focus:border-emerald-500"
+                placeholder="••••••••"
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-emerald-500 hover:bg-emerald-400 px-4 py-3 text-sm font-bold text-zinc-950 transition"
+            >
+              Criar conta e acessar painel
+            </button>
+          </form>
+        )}
+
+        <div className="mt-5 pt-4 border-t border-zinc-800 text-center text-sm">
+          <Link className="text-zinc-300 hover:text-white hover:underline" href="/app/login">
+            Já tem conta? Entrar no painel
           </Link>
         </div>
       </div>

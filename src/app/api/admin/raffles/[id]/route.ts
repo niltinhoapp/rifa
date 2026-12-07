@@ -75,14 +75,19 @@ export async function PATCH(
 
   const patch: Record<string, any> = {
     title: typeof body.title === "string" ? body.title.trim() : undefined,
-    description: typeof body.description === "string" ? body.description.trim() : null,
+    description: typeof body.description === "string" ? body.description.trim() || null : null,
     prize_title: typeof body.prize_title === "string" ? body.prize_title.trim() || null : null,
+    pix_key: typeof body.pix_key === "string" ? body.pix_key.trim() || null : undefined,
     draw_date: body.draw_date ?? null,
     payment_mode: body.payment_mode ?? "pix_manual",
     payment_instructions: typeof body.payment_instructions === "string" ? body.payment_instructions.trim() || null : null,
     reserve_unit: reserveUnit,
     reserve_value: reserveUnit === "until_draw" ? 0 : Math.max(1, Number(body.reserve_value ?? 24)),
   };
+
+  if (typeof body.price_cents === "number" && Number.isInteger(body.price_cents) && body.price_cents > 0) {
+    patch.price_cents = body.price_cents;
+  }
 
   if (body.total_numbers != null) {
     const n = Number(body.total_numbers);
